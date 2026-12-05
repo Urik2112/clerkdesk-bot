@@ -1,511 +1,683 @@
+"""
+ClerkDesk — Telegram Business chat automation bot.
+
+Run as a Render Background Worker (long polling).
+Python 3.11+ recommended. Data is stored in SQLite at DB_PATH.
+
+Important:
+- Enable Business Mode / Secretary Mode for the bot in @BotFather.
+- Connect the bot in Telegram Business settings and grant the required rights:
+  can_reply, can_read_messages, can_delete_all_messages (for auto-delete).
+- Set ADMIN_IDS to the Telegram numeric user ID(s) of the account owner/admins.
+- Business chat commands are sent by the connected account owner in the relevant
+  customer chat: .mute, .mute 10m, .unmute, .ban, .unban, .spam.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
 import re
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
+from typing import Optional
 
-import asyncpg
-from aiogram import Bot, Dispatcher, F
-from aiohttp import web
-from aiogram.filters import Command, CommandObject
-from aiogram.types import (BusinessConnection, BusinessMessagesDeleted, CallbackQuery,
-                           ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Message)
+import aiosqlite
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BusinessConnection,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from dotenv import load_dotenv
 
 load_dotenv()
-bot = Bot(os.environ["BOT_TOKEN"])
-dp = Dispatcher()
-TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
-DATABASE_URL = os.environ["DATABASE_URL"]
-pool = None
-RETENTION = 30 * 86400  # архив 30 дней
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS conns(id TEXT PRIMARY KEY, owner BIGINT, enabled INTEGER);
-CREATE TABLE IF NOT EXISTS msgs(conn TEXT, chat BIGINT, mid BIGINT, uid BIGINT, name TEXT, text TEXT,
-  ctype TEXT, fid TEXT, ts BIGINT, deleted INTEGER DEFAULT 0, PRIMARY KEY(conn, chat, mid));
-CREATE INDEX IF NOT EXISTS msgs_ts ON msgs(ts);
-CREATE TABLE IF NOT EXISTS rules(id BIGSERIAL PRIMARY KEY, scope BIGINT, kw TEXT, reply TEXT, h1 INTEGER, h2 INTEGER);
-CREATE TABLE IF NOT EXISTS snips(scope BIGINT, name TEXT, text TEXT, PRIMARY KEY(scope, name));
-CREATE TABLE IF NOT EXISTS lib(scope BIGINT, name TEXT, kind TEXT, fid TEXT, PRIMARY KEY(scope, name, kind));
-CREATE TABLE IF NOT EXISTS warns(chat BIGINT, uid BIGINT, n INTEGER, PRIMARY KEY(chat, uid));
-CREATE TABLE IF NOT EXISTS gset(chat BIGINT PRIMARY KEY, antilinks INTEGER DEFAULT 0, warns INTEGER DEFAULT 3,
-  mute_min INTEGER DEFAULT 60, flood INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS posts(id BIGSERIAL PRIMARY KEY, owner BIGINT, target TEXT, text TEXT, ts BIGINT, sent INTEGER DEFAULT 0);
-"""
-
-
-def _pg(sql):
-    n, out = 0, []
-    for ch in sql:
-        if ch == "?":
-            n += 1
-            out.append(f"${n}")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _dsn(url):
-    p = urlsplit(url)
-    qs = [(k, v) for k, v in parse_qsl(p.query) if k != "channel_binding"]
-    return urlunsplit(p._replace(query=urlencode(qs)))
-
-
-async def init_db():
-    global pool
-    pool = await asyncpg.create_pool(_dsn(DATABASE_URL), min_size=1, max_size=5, statement_cache_size=0,
-                                     max_inactive_connection_lifetime=60)
-    async with pool.acquire() as c:
-        await c.execute(SCHEMA)
-
-
-async def q(sql, args=(), one=False):
-    sql = _pg(sql)
-    for attempt in (1, 2):
-        try:
-            async with pool.acquire() as c:
-                if sql.lstrip()[:6].upper() == "SELECT":
-                    return await (c.fetchrow(sql, *args) if one else c.fetch(sql, *args))
-                if "RETURNING" in sql:
-                    return await c.fetchval(sql, *args)
-                await c.execute(sql, *args)
-                return None
-        except (OSError, asyncpg.PostgresConnectionError):
-            if attempt == 2:
-                raise
-            await asyncio.sleep(1)
-
-
-# ---------- общие хелперы ----------
-
-def fid_of(m: Message):
-    if m.photo:
-        return m.photo[-1].file_id
-    for a in ("video", "voice", "document", "animation", "video_note", "audio", "sticker"):
-        o = getattr(m, a, None)
-        if o:
-            return o.file_id
-
-
-async def resend(chat, ctype, fid, caption=None, **kw):
-    fn = {"photo": bot.send_photo, "video": bot.send_video, "voice": bot.send_voice,
-          "document": bot.send_document, "animation": bot.send_animation,
-          "video_note": bot.send_video_note, "audio": bot.send_audio,
-          "sticker": bot.send_sticker}[ctype]
-    extra = {}
-    if caption:
-        if ctype in ("video_note", "sticker"):
-            await bot.send_message(chat, caption, **kw)
-        else:
-            extra["caption"] = caption
-    await fn(chat, fid, **extra, **kw)
-
-
-def in_window(h1, h2):
-    if h1 is None:
-        return True
-    h = datetime.now(TZ).hour
-    return h1 <= h < h2 if h1 <= h2 else (h >= h1 or h < h2)
-
-
-last_hit = {}
-
-
-async def match_rule(scope, chat, text):
-    t = (text or "").lower()
-    for rid, kw, reply, h1, h2 in await q("SELECT id,kw,reply,h1,h2 FROM rules WHERE scope=?", (scope,)):
-        if not (kw == "*" or kw in t) or not in_window(h1, h2):
-            continue
-        cooldown = 6 * 3600 if kw == "*" else 30
-        if time.time() - last_hit.get((rid, chat), 0) < cooldown:
-            continue
-        last_hit[(rid, chat)] = time.time()
-        return reply
-
-
-_adm = {}
-
-
-async def is_admin(chat, uid):
-    k, v = (chat, uid), _adm.get((chat, uid))
-    if v and time.time() - v[0] < 60:
-        return v[1]
-    try:
-        ok = (await bot.get_chat_member(chat, uid)).status in ("administrator", "creator")
-    except Exception:
-        ok = False
-    _adm[k] = (time.time(), ok)
-    return ok
-
-
-async def allowed(m: Message):
-    return m.chat.type == "private" or await is_admin(m.chat.id, m.from_user.id)
-
-
-# ---------- меню ----------
-
-SECTIONS = {
-    "rules": "Автоответы\n/rule слово | ответ | 22-8 — триггер (часы необязательны; слово * = любое сообщение, ответ раз в 6 ч на чат)\n/rules — список, /delrule № — удалить\nРаботает в личных чатах (Business) и в группах (в группе команды — только админы).",
-    "snips": "Шаблоны\n/snip имя | текст — сохранить\n/snips — список, /delsnip имя — удалить\nВ любом личном чате (Business) напиши .s имя — твоё сообщение заменится шаблоном.",
-    "arch": "Архив\n/archive — последние удалённые собеседниками сообщения (хранение 30 дней).\nБот также сам присылает уведомления об удалённых и изменённых сообщениях.",
-    "lib": "Библиотека\nПришли боту голосовое или GIF с подписью /lib имя.\nВ личном чате напиши .voice имя или .gif имя — бот отправит файл от твоего имени.",
-    "mod": "Модерация (в группе, бот — админ)\n/warn, /unwarn, /mute [мин], /unmute — ответом на сообщение\n/set antilinks 0|1 · /set warns 3 · /set mute 60 · /set flood 6",
-    "post": "Постинг\n/post @канал | 2026-12-06 18:30 | текст — отложенный пост (бот — админ канала)\n/posts — очередь, /delpost № — отменить",
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {
+    int(value.strip())
+    for value in os.getenv("ADMIN_IDS", "").split(",")
+    if value.strip().isdigit()
 }
+DB_PATH = os.getenv("DB_PATH", "/var/data/clerkdesk.sqlite3")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+TRANSCRIPTION_MODEL = os.getenv("TRANSCRIPTION_MODEL", "gpt-4o-mini-transcribe")
+SPAM_WINDOW_SECONDS = int(os.getenv("SPAM_WINDOW_SECONDS", "10"))
+SPAM_MAX_MESSAGES = int(os.getenv("SPAM_MAX_MESSAGES", "6"))
+SPAM_DUPLICATE_LIMIT = int(os.getenv("SPAM_DUPLICATE_LIMIT", "3"))
+SPAM_MUTE_MINUTES = int(os.getenv("SPAM_MUTE_MINUTES", "10"))
+AUTO_DELETE_SPAM = os.getenv("AUTO_DELETE_SPAM", "true").lower() == "true"
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN is required. Add it to Render environment variables.")
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("clerkdesk")
+
+router = Router()
+dp = Dispatcher()
+dp.include_router(router)
+
+# In-memory rate window. The durable mute/ban state lives in SQLite.
+message_windows: dict[tuple[str, int], deque[float]] = defaultdict(deque)
+duplicate_windows: dict[tuple[str, int], deque[tuple[float, str]]] = defaultdict(deque)
+
+db: Optional[aiosqlite.Connection] = None
+openai_client = None
 
 
-def kb():
-    names = [("Автоответы", "rules"), ("Шаблоны", "snips"), ("Архив", "arch"),
-             ("Библиотека", "lib"), ("Модерация", "mod"), ("Постинг", "post")]
+def utc_now() -> int:
+    return int(time.time())
+
+
+def is_admin(user_id: Optional[int]) -> bool:
+    return bool(user_id and user_id in ADMIN_IDS)
+
+
+def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=n, callback_data=f"h:{k}") for n, k in names[i:i + 2]] for i in range(0, 6, 2)])
+        [InlineKeyboardButton(text="⚙️ Автоответы", callback_data="menu:rules")],
+        [InlineKeyboardButton(text="💬 Быстрые ответы", callback_data="menu:templates")],
+        [InlineKeyboardButton(text="🛡 Антиспам и блокировки", callback_data="menu:security")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="menu:stats")],
+        [InlineKeyboardButton(text="❔ Инструкция", callback_data="menu:help")],
+    ])
 
 
-@dp.message(Command("start", "help"), F.chat.type == "private")
-async def c_start(m: Message):
-    await m.answer("Подключение: Telegram → Настройки → Telegram для бизнеса → Чат-боты → выбери этого бота "
-                   "(нужен Premium; дай права отвечать и удалять сообщения). Разделы:", reply_markup=kb())
+def back_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu:home")]
+    ])
 
 
-@dp.callback_query(F.data.startswith("h:"))
-async def cb_help(c: CallbackQuery):
+async def init_db() -> None:
+    global db
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    db = await aiosqlite.connect(DB_PATH)
+    db.row_factory = aiosqlite.Row
+    await db.execute("PRAGMA journal_mode=WAL")
+    await db.execute("PRAGMA foreign_keys=ON")
+    await db.executescript("""
+    CREATE TABLE IF NOT EXISTS connections (
+        connection_id TEXT PRIMARY KEY,
+        owner_id INTEGER NOT NULL,
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        can_reply INTEGER NOT NULL DEFAULT 0,
+        can_read_messages INTEGER NOT NULL DEFAULT 0,
+        can_delete_all_messages INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chat_state (
+        connection_id TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        muted_until INTEGER,
+        reason TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(connection_id, chat_id)
+    );
+    CREATE TABLE IF NOT EXISTS rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER NOT NULL,
+        match_type TEXT NOT NULL CHECK(match_type IN ('keyword','contains','exact')),
+        phrase TEXT NOT NULL,
+        response TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS counters (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS violations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        connection_id TEXT NOT NULL,
+        chat_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        details TEXT,
+        created_at INTEGER NOT NULL
+    );
+    """)
+    await db.commit()
+
+
+async def db_execute(sql: str, params: tuple = ()) -> None:
+    assert db is not None
+    await db.execute(sql, params)
+    await db.commit()
+
+
+async def db_fetchone(sql: str, params: tuple = ()):
+    assert db is not None
+    async with db.execute(sql, params) as cur:
+        return await cur.fetchone()
+
+
+async def db_fetchall(sql: str, params: tuple = ()):
+    assert db is not None
+    async with db.execute(sql, params) as cur:
+        return await cur.fetchall()
+
+
+async def increment(key: str, amount: int = 1) -> None:
+    await db_execute(
+        """INSERT INTO counters(key,value) VALUES(?,?)
+           ON CONFLICT(key) DO UPDATE SET value=value+excluded.value""",
+        (key, amount),
+    )
+
+
+async def connection_rights(connection: BusinessConnection) -> None:
+    rights = connection.rights
+    await db_execute(
+        """INSERT INTO connections
+        (connection_id,owner_id,is_enabled,can_reply,can_read_messages,
+         can_delete_all_messages,updated_at)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(connection_id) DO UPDATE SET
+        owner_id=excluded.owner_id,is_enabled=excluded.is_enabled,
+        can_reply=excluded.can_reply,can_read_messages=excluded.can_read_messages,
+        can_delete_all_messages=excluded.can_delete_all_messages,
+        updated_at=excluded.updated_at""",
+        (
+            connection.id,
+            connection.user.id,
+            int(connection.is_enabled),
+            int(bool(rights and rights.can_reply)),
+            int(bool(rights and rights.can_read_messages)),
+            int(bool(rights and rights.can_delete_all_messages)),
+            utc_now(),
+        ),
+    )
+    log.info("Business connection updated: owner=%s enabled=%s rights=%s",
+             connection.user.id, connection.is_enabled, rights)
+
+
+async def get_connection(connection_id: str):
+    return await db_fetchone(
+        "SELECT * FROM connections WHERE connection_id=?", (connection_id,)
+    )
+
+
+async def get_chat_state(connection_id: str, chat_id: int):
+    row = await db_fetchone(
+        "SELECT * FROM chat_state WHERE connection_id=? AND chat_id=?",
+        (connection_id, chat_id),
+    )
+    if row and row["status"] == "muted" and row["muted_until"]:
+        if row["muted_until"] <= utc_now():
+            await db_execute(
+                "UPDATE chat_state SET status='active',muted_until=NULL,reason=NULL,updated_at=? "
+                "WHERE connection_id=? AND chat_id=?",
+                (utc_now(), connection_id, chat_id),
+            )
+            return None
+    return row
+
+
+async def set_chat_status(connection_id: str, chat_id: int, status: str,
+                          duration_seconds: Optional[int] = None, reason: str = "") -> None:
+    until = utc_now() + duration_seconds if duration_seconds else None
+    await db_execute(
+        """INSERT INTO chat_state(connection_id,chat_id,status,muted_until,reason,updated_at)
+        VALUES(?,?,?,?,?,?)
+        ON CONFLICT(connection_id,chat_id) DO UPDATE SET
+        status=excluded.status,muted_until=excluded.muted_until,
+        reason=excluded.reason,updated_at=excluded.updated_at""",
+        (connection_id, chat_id, status, until, reason, utc_now()),
+    )
+
+
+def parse_duration(value: str) -> Optional[int]:
+    match = re.fullmatch(r"(\d+)(s|m|h|d)", value.lower())
+    if not match:
+        return None
+    number = int(match.group(1))
+    multiplier = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    seconds = number * multiplier
+    return seconds if 1 <= seconds <= 30 * 86400 else None
+
+
+async def business_send(bot: Bot, message: Message, text: str) -> None:
+    if not message.business_connection_id:
+        return
+    await bot.send_message(
+        chat_id=message.chat.id,
+        text=text,
+        business_connection_id=message.business_connection_id,
+    )
+
+
+async def business_delete(bot: Bot, message: Message) -> bool:
+    if not message.business_connection_id:
+        return False
+    connection = await get_connection(message.business_connection_id)
+    if not connection or not connection["can_delete_all_messages"]:
+        return False
     try:
-        await c.message.edit_text(SECTIONS[c.data[2:]], reply_markup=kb())
-    except Exception:
-        pass
-    await c.answer()
+        await bot.delete_business_messages(
+            business_connection_id=message.business_connection_id,
+            message_ids=[message.message_id],
+        )
+        return True
+    except TelegramAPIError as exc:
+        log.warning("Could not delete business message %s: %s", message.message_id, exc)
+        return False
 
 
-# ---------- Telegram Business ----------
-
-async def owner_of(conn):
-    r = await q("SELECT owner FROM conns WHERE id=?", (conn,), one=True)
-    return r[0] if r else None
-
-
-async def cache(m: Message):
-    u = m.from_user
-    ct = getattr(m.content_type, "value", str(m.content_type))
-    await q("INSERT INTO msgs(conn,chat,mid,uid,name,text,ctype,fid,ts) VALUES(?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(conn,chat,mid) DO UPDATE SET uid=EXCLUDED.uid, name=EXCLUDED.name, text=EXCLUDED.text, "
-            "ctype=EXCLUDED.ctype, fid=EXCLUDED.fid, ts=EXCLUDED.ts, deleted=0",
-            (m.business_connection_id, m.chat.id, m.message_id, u.id if u else 0,
-             u.full_name if u else "", m.text or m.caption, ct, fid_of(m), int(time.time())))
-
-
-@dp.business_connection()
-async def on_conn(c: BusinessConnection):
-    await q("INSERT INTO conns VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET owner=EXCLUDED.owner, enabled=EXCLUDED.enabled", (c.id, c.user.id, int(c.is_enabled)))
-    if c.is_enabled:
+async def notify_admins(bot: Bot, text: str) -> None:
+    for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(c.user_chat_id, "Бизнес-подключение активно. /start — меню.")
-        except Exception:
+            await bot.send_message(admin_id, text)
+        except TelegramAPIError:
+            log.warning("Could not notify admin %s. The admin may need to press /start.", admin_id)
+
+
+async def owner_notice(bot: Bot, owner_id: int, text: str) -> None:
+    """Send command feedback privately, never into the customer's business chat."""
+    try:
+        await bot.send_message(owner_id, text)
+    except TelegramAPIError:
+        log.warning("Could not send private notice to owner %s; ask them to /start the bot.", owner_id)
+
+
+async def handle_owner_command(bot: Bot, message: Message, owner_id: int) -> bool:
+    """Handle commands typed by the connected account owner inside a managed chat."""
+    text = (message.text or "").strip()
+    if not text.startswith(".") or message.from_user is None:
+        return False
+    if message.from_user.id != owner_id or not is_admin(owner_id):
+        return False
+
+    parts = text.split()
+    command = parts[0].lower()
+    connection_id = message.business_connection_id
+    chat_id = message.chat.id
+
+    if command == ".mute":
+        duration = parse_duration(parts[1]) if len(parts) > 1 else None
+        if len(parts) > 1 and duration is None:
+            await owner_notice(bot, owner_id, "Формат: .mute, .mute 10m, .mute 1h или .mute 1d")
+            return True
+        await set_chat_status(connection_id, chat_id, "muted", duration, "manual mute")
+        await business_delete(bot, message)  # remove the owner's moderation command if permitted
+        await owner_notice(bot, owner_id, f"🔇 Мут включён для чата {chat_id}." +
+                           (f" Срок: {parts[1]}." if duration else " Без срока."))
+        return True
+
+    if command == ".unmute":
+        await set_chat_status(connection_id, chat_id, "active")
+        await business_delete(bot, message)
+        await owner_notice(bot, owner_id, f"🔊 Мут снят для чата {chat_id}.")
+        return True
+
+    if command == ".ban":
+        await set_chat_status(connection_id, chat_id, "banned", reason="manual ban")
+        await business_delete(bot, message)
+        await owner_notice(bot, owner_id, f"⛔ Автоматизация отключена для чата {chat_id}.")
+        return True
+
+    if command == ".unban":
+        await set_chat_status(connection_id, chat_id, "active")
+        await business_delete(bot, message)
+        await owner_notice(bot, owner_id, f"✅ Блокировка снята для чата {chat_id}.")
+        return True
+
+    if command == ".spam":
+        await set_chat_status(connection_id, chat_id, "banned", reason="marked as spam")
+        await db_execute(
+            "INSERT INTO violations(connection_id,chat_id,kind,details,created_at) VALUES(?,?,?,?,?)",
+            (connection_id, chat_id, "manual_spam", "Marked by owner with .spam", utc_now()),
+        )
+        await increment("spam_marked")
+        await business_delete(bot, message)
+        await owner_notice(bot, owner_id, f"🚫 Чат {chat_id} отмечен как спам.")
+        return True
+
+    return False
+
+
+async def detect_spam(message: Message) -> tuple[bool, str]:
+    connection_id = message.business_connection_id or ""
+    chat_id = message.chat.id
+    key = (connection_id, chat_id)
+    now = time.monotonic()
+    window = message_windows[key]
+    while window and now - window[0] > SPAM_WINDOW_SECONDS:
+        window.popleft()
+    window.append(now)
+
+    text = (message.text or message.caption or "").strip().lower()
+    duplicates = duplicate_windows[key]
+    while duplicates and now - duplicates[0][0] > 60:
+        duplicates.popleft()
+    if text:
+        duplicates.append((now, text[:500]))
+
+    if len(window) > SPAM_MAX_MESSAGES:
+        return True, f"more than {SPAM_MAX_MESSAGES} messages in {SPAM_WINDOW_SECONDS}s"
+    if text and sum(1 for _, item in duplicates if item == text) >= SPAM_DUPLICATE_LIMIT:
+        return True, "repeated identical message"
+    if len(re.findall(r"https?://|t\.me/|www\.", text)) >= 3:
+        return True, "multiple links in one message"
+    return False, ""
+
+
+async def transcribe_voice(bot: Bot, message: Message) -> Optional[str]:
+    if not OPENAI_API_KEY or not message.voice:
+        return None
+    global openai_client
+    if openai_client is None:
+        from openai import AsyncOpenAI
+        openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+
+    import tempfile
+    from pathlib import Path
+
+    file = await bot.get_file(message.voice.file_id)
+    suffix = ".ogg"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        temp_path = tmp.name
+    try:
+        await bot.download_file(file.file_path, destination=temp_path)
+        with open(temp_path, "rb") as audio:
+            result = await openai_client.audio.transcriptions.create(
+                model=TRANSCRIPTION_MODEL,
+                file=audio,
+            )
+        return (result.text or "").strip()
+    except Exception:
+        log.exception("Voice transcription failed")
+        return None
+    finally:
+        try:
+            Path(temp_path).unlink(missing_ok=True)
+        except OSError:
             pass
 
 
-@dp.business_message()
-async def on_bmsg(m: Message):
-    owner = await owner_of(m.business_connection_id)
-    await cache(m)
-    if owner is None or not m.from_user:
+async def find_auto_reply(owner_id: int, text: str) -> Optional[str]:
+    if not text:
+        return None
+    rules = await db_fetchall(
+        "SELECT match_type,phrase,response FROM rules WHERE owner_id=? AND enabled=1 ORDER BY id DESC",
+        (owner_id,),
+    )
+    normalized = text.casefold()
+    for rule in rules:
+        phrase = rule["phrase"].casefold()
+        mode = rule["match_type"]
+        if (mode == "exact" and normalized == phrase) or \
+           (mode == "contains" and phrase in normalized) or \
+           (mode == "keyword" and re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", normalized)):
+            return rule["response"]
+    return None
+
+
+async def process_business_message(bot: Bot, message: Message) -> None:
+    if not message.business_connection_id or message.chat.type != ChatType.PRIVATE:
         return
-    if m.from_user.id == owner:
-        await own_cmd(m, owner)
+    connection = await get_connection(message.business_connection_id)
+    if not connection or not connection["is_enabled"]:
         return
-    r = await match_rule(owner, m.chat.id, m.text or m.caption)
-    if r:
-        await bot.send_message(m.chat.id, r, business_connection_id=m.business_connection_id)
+    owner_id = int(connection["owner_id"])
 
-
-async def own_cmd(m: Message, owner: int):
-    t = (m.text or "").strip()
-    if not t.startswith("."):
+    # Owner commands are typed in the target customer chat; no user ID is required.
+    if await handle_owner_command(bot, message, owner_id):
         return
-    cmd, _, arg = t[1:].partition(" ")
-    cmd, arg, bc = cmd.lower(), arg.strip().lower(), m.business_connection_id
-    if cmd == "s":
-        r = await q("SELECT text FROM snips WHERE scope=? AND name=?", (owner, arg), one=True)
-        if r:
-            await bot.edit_message_text(r[0], business_connection_id=bc, chat_id=m.chat.id, message_id=m.message_id)
-    elif cmd in ("voice", "gif"):
-        kind = "voice" if cmd == "voice" else "animation"
-        r = await q("SELECT fid FROM lib WHERE scope=? AND name=? AND kind=?", (owner, arg, kind), one=True)
-        if r:
-            await bot.delete_business_messages(bc, [m.message_id])
-            await resend(m.chat.id, kind, r[0], business_connection_id=bc)
 
-
-@dp.edited_business_message()
-async def on_bedit(m: Message):
-    owner = await owner_of(m.business_connection_id)
-    old = await q("SELECT text FROM msgs WHERE conn=? AND chat=? AND mid=?",
-                  (m.business_connection_id, m.chat.id, m.message_id), one=True)
-    await cache(m)
-    new = m.text or m.caption
-    if owner and m.from_user and m.from_user.id != owner and old and old[0] != new:
-        await bot.send_message(owner, f"✏️ {m.from_user.full_name} изменил(а) сообщение\n"
-                                      f"Было: {old[0] or '—'}\nСтало: {new or '—'}")
-
-
-@dp.deleted_business_messages()
-async def on_bdel(d: BusinessMessagesDeleted):
-    owner = await owner_of(d.business_connection_id)
-    if owner is None:
+    # Ignore outgoing owner messages and messages from other bots.
+    if message.from_user and (message.from_user.id == owner_id or message.from_user.is_bot):
         return
-    for mid in d.message_ids:
-        key = (d.business_connection_id, d.chat.id, mid)
-        r = await q("SELECT uid,name,text,ctype,fid FROM msgs WHERE conn=? AND chat=? AND mid=?", key, one=True)
-        if not r:
-            continue
-        await q("UPDATE msgs SET deleted=1 WHERE conn=? AND chat=? AND mid=?", key)
-        uid, name, text, ctype, fid = r
-        if uid == owner:
-            continue
-        head = f"🗑 {name} удалил(а) сообщение"
-        if ctype == "text" or not fid:
-            await bot.send_message(owner, f"{head}:\n{text or '[' + ctype + ']'}")
+
+    state = await get_chat_state(message.business_connection_id, message.chat.id)
+    if state and state["status"] in ("muted", "banned"):
+        if AUTO_DELETE_SPAM:
+            await business_delete(bot, message)
+        await increment("blocked_messages")
+        return
+
+    is_spam, reason = await detect_spam(message)
+    if is_spam:
+        await db_execute(
+            "INSERT INTO violations(connection_id,chat_id,kind,details,created_at) VALUES(?,?,?,?,?)",
+            (message.business_connection_id, message.chat.id, "auto_spam", reason, utc_now()),
+        )
+        await set_chat_status(
+            message.business_connection_id, message.chat.id, "muted",
+            SPAM_MUTE_MINUTES * 60, "automatic anti-spam",
+        )
+        await increment("spam_detected")
+        if AUTO_DELETE_SPAM:
+            await business_delete(bot, message)
+        await notify_admins(
+            bot,
+            f"🛡 ClerkDesk обнаружил спам\nЧат: {message.chat.id}\nПричина: {reason}\n"
+            f"Автомут: {SPAM_MUTE_MINUTES} мин.",
+        )
+        return
+
+    # Voice messages: transcribe and run the same text rules.
+    incoming_text = message.text or message.caption or ""
+    if message.voice:
+        transcript = await transcribe_voice(bot, message)
+        if transcript:
+            await increment("voice_transcribed")
+            await notify_admins(
+                bot,
+                f"🎙 Распознано голосовое из чата {message.chat.id}:\n{transcript[:3500]}",
+            )
+            incoming_text = transcript
         else:
-            await resend(owner, ctype, fid, f"{head}\n{text or ''}".strip())
+            return
+
+    response = await find_auto_reply(owner_id, incoming_text)
+    if response:
+        rights = await get_connection(message.business_connection_id)
+        if rights and rights["can_reply"]:
+            await bot.send_message(
+                chat_id=message.chat.id,
+                text=response,
+                business_connection_id=message.business_connection_id,
+            )
+            await increment("auto_replies")
+            return
+
+    # No automatic reply configured. The message remains in the owner's Telegram chat.
 
 
-# ---------- команды в личке с ботом и в группах: правила, шаблоны, библиотека ----------
-
-@dp.message(Command("rule"))
-async def c_rule(m: Message, command: CommandObject):
-    if not await allowed(m):
-        return
-    p = [x.strip() for x in (command.args or "").split("|", 2)]
-    if len(p) < 2 or not p[0] or not p[1]:
-        return await m.reply("Формат: /rule слово | ответ | 22-8 (часы необязательны; * — любое сообщение)")
-    h1 = h2 = None
-    if len(p) > 2:
-        mm = re.fullmatch(r"(\d{1,2})-(\d{1,2})", p[2])
-        if mm:
-            h1, h2 = int(mm[1]), int(mm[2])
-    rid = await q("INSERT INTO rules(scope,kw,reply,h1,h2) VALUES(?,?,?,?,?) RETURNING id", (m.chat.id, p[0].lower(), p[1], h1, h2))
-    await m.reply(f"Правило #{rid} добавлено.")
+@router.business_connection()
+async def on_business_connection(connection: BusinessConnection) -> None:
+    await connection_rights(connection)
+    if not connection.is_enabled:
+        log.info("Business connection disabled: %s", connection.id)
 
 
-@dp.message(Command("rules"))
-async def c_rules(m: Message):
-    if not await allowed(m):
-        return
-    rows = await q("SELECT id,kw,reply,h1,h2 FROM rules WHERE scope=?", (m.chat.id,))
-    await m.reply("\n".join(f"#{i} [{k}] → {r}" + (f" ({a}-{b} ч)" if a is not None else "")
-                            for i, k, r, a, b in rows) or "Правил нет.")
-
-
-@dp.message(Command("delrule"))
-async def c_delrule(m: Message, command: CommandObject):
-    if await allowed(m) and (command.args or "").isdigit():
-        await q("DELETE FROM rules WHERE id=? AND scope=?", (int(command.args), m.chat.id))
-        await m.reply("Удалено.")
-
-
-@dp.message(Command("snip"), F.chat.type == "private")
-async def c_snip(m: Message, command: CommandObject):
-    p = [x.strip() for x in (command.args or "").split("|", 1)]
-    if len(p) < 2 or not p[0] or not p[1]:
-        return await m.reply("Формат: /snip имя | текст")
-    await q("INSERT INTO snips VALUES(?,?,?) ON CONFLICT(scope,name) DO UPDATE SET text=EXCLUDED.text", (m.chat.id, p[0].lower(), p[1]))
-    await m.reply(f"Шаблон «{p[0].lower()}» сохранён. В чате: .s {p[0].lower()}")
-
-
-@dp.message(Command("snips"), F.chat.type == "private")
-async def c_snips(m: Message):
-    rows = await q("SELECT name,text FROM snips WHERE scope=?", (m.chat.id,))
-    await m.reply("\n".join(f"{n} → {t}" for n, t in rows)[:4000] or "Шаблонов нет.")
-
-
-@dp.message(Command("delsnip"), F.chat.type == "private")
-async def c_delsnip(m: Message, command: CommandObject):
-    await q("DELETE FROM snips WHERE scope=? AND name=?", (m.chat.id, (command.args or "").strip().lower()))
-    await m.reply("Удалено.")
-
-
-@dp.message(F.chat.type == "private", F.caption.startswith("/lib "), F.voice | F.animation)
-async def c_lib(m: Message):
-    name = m.caption[5:].strip().lower()
-    kind, fid = ("voice", m.voice.file_id) if m.voice else ("animation", m.animation.file_id)
-    await q("INSERT INTO lib VALUES(?,?,?,?) ON CONFLICT(scope,name,kind) DO UPDATE SET fid=EXCLUDED.fid", (m.chat.id, name, kind, fid))
-    await m.reply(f"Сохранено: {name} ({kind}). В чате: .{'voice' if m.voice else 'gif'} {name}")
-
-
-@dp.message(Command("archive"), F.chat.type == "private")
-async def c_archive(m: Message):
-    uid = m.from_user.id
-    rows = await q("SELECT s.name,s.text,s.ctype,s.ts FROM msgs s JOIN conns c ON c.id=s.conn "
-                   "WHERE c.owner=? AND s.deleted=1 AND s.uid!=? ORDER BY s.ts DESC LIMIT 20", (uid, uid))
-    if not rows:
-        return await m.answer("Архив пуст.")
-    await m.answer("\n\n".join(f"{datetime.fromtimestamp(ts, TZ):%d.%m %H:%M} · {n}: {t or '[' + c + ']'}"
-                               for n, t, c, ts in rows)[:4000])
-
-
-# ---------- отложенный постинг ----------
-
-@dp.message(Command("post"), F.chat.type == "private")
-async def c_post(m: Message, command: CommandObject):
-    p = [x.strip() for x in (command.args or "").split("|", 2)]
+@router.business_message()
+async def on_business_message(message: Message, bot: Bot) -> None:
     try:
-        assert len(p) == 3 and p[0] and p[2]
-        dt = datetime.strptime(p[1], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        await process_business_message(bot, message)
     except Exception:
-        return await m.reply("Формат: /post @канал | 2026-12-06 18:30 | текст\nБот должен быть админом канала.")
-    pid = await q("INSERT INTO posts(owner,target,text,ts) VALUES(?,?,?,?) RETURNING id",
-                  (m.from_user.id, p[0], p[2], int(dt.timestamp())))
-    await m.reply(f"Пост #{pid} запланирован на {dt:%d.%m.%Y %H:%M}.")
+        log.exception("Failed to process business message")
 
 
-@dp.message(Command("posts"), F.chat.type == "private")
-async def c_posts(m: Message):
-    rows = await q("SELECT id,target,ts,text FROM posts WHERE owner=? AND sent=0 ORDER BY ts", (m.from_user.id,))
-    await m.reply("\n".join(f"#{i} {t} · {datetime.fromtimestamp(ts, TZ):%d.%m %H:%M} · {x[:40]}"
-                            for i, t, ts, x in rows) or "Очередь пуста.")
-
-
-@dp.message(Command("delpost"), F.chat.type == "private")
-async def c_delpost(m: Message, command: CommandObject):
-    if (command.args or "").isdigit():
-        await q("DELETE FROM posts WHERE id=? AND owner=? AND sent=0", (int(command.args), m.from_user.id))
-        await m.reply("Отменено.")
-
-
-async def worker():
-    while True:
-        try:
-            now = int(time.time())
-            for pid, owner, target, text in await q("SELECT id,owner,target,text FROM posts WHERE sent=0 AND ts<=?", (now,)):
-                await q("UPDATE posts SET sent=1 WHERE id=?", (pid,))
-                try:
-                    await bot.send_message(target, text)
-                except Exception as e:
-                    await bot.send_message(owner, f"Пост #{pid} не отправлен: {e}")
-            await q("DELETE FROM msgs WHERE ts<?", (now - RETENTION,))
-        except Exception:
-            logging.exception("worker")
-        await asyncio.sleep(20)
-
-
-# ---------- модерация групп ----------
-
-G = F.chat.type.in_({"group", "supergroup"})
-LINK = re.compile(r"(https?://|t\.me/|www\.)", re.I)
-flood = defaultdict(deque)
-KEYS = {"antilinks": "antilinks", "warns": "warns", "mute": "mute_min", "flood": "flood"}
-FULL = ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True,
-                       can_send_videos=True, can_send_video_notes=True, can_send_voice_notes=True,
-                       can_send_polls=True, can_send_other_messages=True, can_add_web_page_previews=True)
-
-
-async def gset(chat):
-    await q("INSERT INTO gset(chat) VALUES(?) ON CONFLICT DO NOTHING", (chat,))
-    return await q("SELECT antilinks,warns,mute_min,flood FROM gset WHERE chat=?", (chat,), one=True)
-
-
-async def mute(chat, uid, minutes):
-    await bot.restrict_chat_member(chat, uid, ChatPermissions(can_send_messages=False),
-                                   until_date=datetime.now(TZ) + timedelta(minutes=minutes))
-
-
-async def add_warn(chat, user, reason):
-    _, limit, mins, _ = await gset(chat)
-    await q("INSERT INTO warns VALUES(?,?,1) ON CONFLICT(chat,uid) DO UPDATE SET n=warns.n+1", (chat, user.id))
-    n = (await q("SELECT n FROM warns WHERE chat=? AND uid=?", (chat, user.id), one=True))[0]
-    if n >= limit:
-        await q("DELETE FROM warns WHERE chat=? AND uid=?", (chat, user.id))
-        await mute(chat, user.id, mins)
-        await bot.send_message(chat, f"{user.full_name}: {reason}. Лимит предупреждений ({limit}) — мут на {mins} мин.")
-    else:
-        await bot.send_message(chat, f"{user.full_name}: {reason}. Предупреждение {n}/{limit}.")
-
-
-@dp.message(Command("warn"), G, F.reply_to_message)
-async def g_warn(m: Message):
-    if await is_admin(m.chat.id, m.from_user.id):
-        await add_warn(m.chat.id, m.reply_to_message.from_user, "нарушение правил")
-
-
-@dp.message(Command("unwarn"), G, F.reply_to_message)
-async def g_unwarn(m: Message):
-    if await is_admin(m.chat.id, m.from_user.id):
-        await q("DELETE FROM warns WHERE chat=? AND uid=?", (m.chat.id, m.reply_to_message.from_user.id))
-        await m.reply("Предупреждения сняты.")
-
-
-@dp.message(Command("mute"), G, F.reply_to_message)
-async def g_mute(m: Message, command: CommandObject):
-    if await is_admin(m.chat.id, m.from_user.id):
-        mins = int(command.args) if (command.args or "").isdigit() else 60
-        await mute(m.chat.id, m.reply_to_message.from_user.id, mins)
-        await m.reply(f"Мут на {mins} мин.")
-
-
-@dp.message(Command("unmute"), G, F.reply_to_message)
-async def g_unmute(m: Message):
-    if await is_admin(m.chat.id, m.from_user.id):
-        await bot.restrict_chat_member(m.chat.id, m.reply_to_message.from_user.id, FULL)
-        await m.reply("Мут снят.")
-
-
-@dp.message(Command("set"), G)
-async def g_set(m: Message, command: CommandObject):
-    if not await is_admin(m.chat.id, m.from_user.id):
+@router.message(CommandStart())
+async def start(message: Message) -> None:
+    if not is_admin(message.from_user.id if message.from_user else None):
+        await message.answer("ClerkDesk работает как подключаемый Telegram Business-бот.")
         return
-    a = (command.args or "").split()
-    if len(a) != 2 or a[0] not in KEYS or not a[1].isdigit():
-        return await m.reply("/set antilinks 0|1 · /set warns 3 · /set mute 60 · /set flood 6 (сообщений за 10 с, 0 — выкл.)")
-    await gset(m.chat.id)
-    await q(f"UPDATE gset SET {KEYS[a[0]]}=? WHERE chat=?", (int(a[1]), m.chat.id))
-    await m.reply("Ок.")
+    await message.answer(
+        "👋 <b>ClerkDesk</b>\n\n"
+        "Панель управления автоматизацией Telegram Business.\n"
+        "Подключи меня в настройках Telegram Business, затем выдай необходимые права.",
+        reply_markup=main_menu(),
+        parse_mode="HTML",
+    )
 
 
-@dp.message(G)  # регистрировать последним среди message-хендлеров
-async def g_any(m: Message):
-    if not m.from_user or m.from_user.is_bot:
+@router.message(Command("id"))
+async def show_id(message: Message) -> None:
+    if message.from_user:
+        await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("menu:"))
+async def menu_callback(call: CallbackQuery) -> None:
+    if not call.from_user or not is_admin(call.from_user.id):
+        await call.answer("Нет доступа", show_alert=True)
         return
-    anti, _, _, fl = await gset(m.chat.id)
-    if not await is_admin(m.chat.id, m.from_user.id):
-        ents = m.entities or m.caption_entities or []
-        if anti and (LINK.search(m.text or m.caption or "") or any(e.type in ("url", "text_link") for e in ents)):
-            await m.delete()
-            return await add_warn(m.chat.id, m.from_user, "ссылки запрещены")
-        if fl:
-            d, now = flood[(m.chat.id, m.from_user.id)], time.time()
-            d.append(now)
-            while d and now - d[0] > 10:
-                d.popleft()
-            if len(d) > fl:
-                d.clear()
-                await m.delete()
-                return await add_warn(m.chat.id, m.from_user, "флуд")
-    r = await match_rule(m.chat.id, m.chat.id, m.text or m.caption)
-    if r:
-        await m.reply(r)
+    action = call.data.split(":", 1)[1]
+    if action == "home":
+        await call.message.edit_text("👋 <b>ClerkDesk</b>\nПанель управления.", reply_markup=main_menu(), parse_mode="HTML")
+    elif action == "rules":
+        rows = await db_fetchall("SELECT id,match_type,phrase,response FROM rules WHERE owner_id=? ORDER BY id DESC LIMIT 20", (call.from_user.id,))
+        body = "\n".join(f"#{r['id']} [{r['match_type']}] {r['phrase']} → {r['response'][:60]}" for r in rows) or "Правил пока нет."
+        body += "\n\nДобавить: /addrule keyword|contains|exact|фраза|ответ"
+        await call.message.edit_text("⚙️ <b>Автоответы</b>\n\n" + body, reply_markup=back_menu(), parse_mode="HTML")
+    elif action == "templates":
+        rows = await db_fetchall("SELECT id,title,body FROM templates WHERE owner_id=? ORDER BY id DESC LIMIT 20", (call.from_user.id,))
+        body = "\n".join(f"#{r['id']} {r['title']}: {r['body'][:70]}" for r in rows) or "Шаблонов пока нет."
+        body += "\n\nДобавить: /addtemplate название|текст"
+        await call.message.edit_text("💬 <b>Быстрые ответы</b>\n\n" + body, reply_markup=back_menu(), parse_mode="HTML")
+    elif action == "security":
+        rows = await db_fetchall("SELECT chat_id,status,muted_until,reason FROM chat_state WHERE status!='active' ORDER BY updated_at DESC LIMIT 30")
+        body = "\n".join(
+            f"Чат {r['chat_id']}: {r['status']}" +
+            (f" до {datetime.fromtimestamp(r['muted_until'], timezone.utc).strftime('%d.%m %H:%M UTC')}" if r['muted_until'] else "") +
+            (f" ({r['reason']})" if r['reason'] else "")
+            for r in rows
+        ) or "Активных блокировок нет."
+        body += "\n\nКоманды в нужном бизнес-чате: .mute, .mute 10m, .unmute, .ban, .unban, .spam"
+        await call.message.edit_text("🛡 <b>Защита</b>\n\n" + body, reply_markup=back_menu(), parse_mode="HTML")
+    elif action == "stats":
+        rows = await db_fetchall("SELECT key,value FROM counters ORDER BY key")
+        body = "\n".join(f"{r['key']}: {r['value']}" for r in rows) or "Статистика пока пустая."
+        await call.message.edit_text("📊 <b>Статистика</b>\n\n" + body, reply_markup=back_menu(), parse_mode="HTML")
+    elif action == "help":
+        await call.message.edit_text(
+            "❔ <b>Инструкция</b>\n\n"
+            "1. В @BotFather включи Business Mode / Secretary Mode.\n"
+            "2. Подключи бота в Telegram → Настройки → Telegram Business → Чат-боты.\n"
+            "3. Разреши доступ к нужным личным чатам.\n"
+            "4. Выдай can_reply и can_read_messages. Для удаления входящих сообщений — can_delete_all_messages.\n\n"
+            "<b>Команды в конкретном чате:</b>\n"
+            ".mute — без срока; .mute 10m — на 10 минут; .unmute — снять мут;\n"
+            ".ban — постоянная блокировка автоматизации; .unban — снять;\n"
+            ".spam — отметить чат как спам.\n\n"
+            "Бот не удаляет сообщения задним числом. Telegram ограничивает удаление сообщений сроком и правами.",
+            reply_markup=back_menu(), parse_mode="HTML",
+        )
+    await call.answer()
 
 
-async def health_server():
-    app = web.Application()
-    app.router.add_get("/", lambda r: web.Response(text="ok"))
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+@router.message(Command("addrule"))
+async def add_rule(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    payload = (message.text or "").partition(" ")[2]
+    parts = payload.split("|", 2)
+    if len(parts) != 3 or parts[0].strip() not in {"keyword", "contains", "exact"}:
+        await message.answer("Формат: /addrule keyword|contains|exact|фраза|ответ")
+        return
+    mode, phrase, response = (part.strip() for part in parts)
+    if not phrase or not response:
+        await message.answer("Фраза и ответ не должны быть пустыми.")
+        return
+    await db_execute(
+        "INSERT INTO rules(owner_id,match_type,phrase,response,created_at) VALUES(?,?,?,?,?)",
+        (message.from_user.id, mode, phrase, response, utc_now()),
+    )
+    await message.answer("✅ Правило добавлено.")
 
 
-async def main():
-    logging.basicConfig(level=logging.INFO)
+@router.message(Command("delrule"))
+async def delete_rule(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").partition(" ")[2].strip()
+    if not value.isdigit():
+        await message.answer("Формат: /delrule ID")
+        return
+    await db_execute("DELETE FROM rules WHERE id=? AND owner_id=?", (int(value), message.from_user.id))
+    await message.answer("Правило удалено, если оно принадлежало тебе.")
+
+
+@router.message(Command("addtemplate"))
+async def add_template(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").partition(" ")[2].split("|", 1)
+    if len(parts) != 2 or not all(p.strip() for p in parts):
+        await message.answer("Формат: /addtemplate название|текст ответа")
+        return
+    await db_execute(
+        "INSERT INTO templates(owner_id,title,body,created_at) VALUES(?,?,?,?)",
+        (message.from_user.id, parts[0].strip(), parts[1].strip(), utc_now()),
+    )
+    await message.answer("✅ Шаблон сохранён.")
+
+
+@router.message(Command("templates"))
+async def list_templates(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    rows = await db_fetchall("SELECT id,title,body FROM templates WHERE owner_id=? ORDER BY id DESC", (message.from_user.id,))
+    if not rows:
+        await message.answer("Шаблонов пока нет. Добавить: /addtemplate название|текст")
+        return
+    await message.answer("\n\n".join(f"#{r['id']} — {r['title']}\n{r['body']}" for r in rows))
+
+
+@router.message(Command("deltemplate"))
+async def delete_template(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    value = (message.text or "").partition(" ")[2].strip()
+    if not value.isdigit():
+        await message.answer("Формат: /deltemplate ID")
+        return
+    await db_execute("DELETE FROM templates WHERE id=? AND owner_id=?", (int(value), message.from_user.id))
+    await message.answer("Шаблон удалён, если он принадлежал тебе.")
+
+
+async def main() -> None:
     await init_db()
-    await health_server()
-    task = asyncio.create_task(worker())
+    bot = Bot(BOT_TOKEN)
+    me = await bot.get_me()
+    log.info("Starting @%s", me.username)
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(
+            bot,
+            allowed_updates=[
+                "message",
+                "business_connection",
+                "business_message",
+                "edited_business_message",
+                "deleted_business_messages",
+                "callback_query",
+            ],
+            close_bot_session=True,
+        )
     finally:
-        task.cancel()
+        if db:
+            await db.close()
 
 
 if __name__ == "__main__":

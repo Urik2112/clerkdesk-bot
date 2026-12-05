@@ -1,17 +1,31 @@
 services:
-  - type: web
+  - type: worker
     name: clerkdesk-bot
     runtime: python
-    plan: free
+    plan: starter
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    healthCheckPath: /
+    autoDeploy: true
+    disk:
+      name: clerkdesk-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: BOT_TOKEN
         sync: false
-      - key: DATABASE_URL
+      - key: ADMIN_IDS
         sync: false
-      - key: TZ_NAME
-        value: Europe/Moscow
-      - key: PYTHON_VERSION
-        value: 3.12.7
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: DB_PATH
+        value: /var/data/clerkdesk.sqlite3
+      - key: SPAM_WINDOW_SECONDS
+        value: "10"
+      - key: SPAM_MAX_MESSAGES
+        value: "6"
+      - key: SPAM_DUPLICATE_LIMIT
+        value: "3"
+      - key: SPAM_MUTE_MINUTES
+        value: "10"
+      - key: AUTO_DELETE_SPAM
+        value: "true"
