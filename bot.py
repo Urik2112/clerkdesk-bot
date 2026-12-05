@@ -5,10 +5,12 @@ import re
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
-import aiosqlite
+import asyncpg
 from aiogram import Bot, Dispatcher, F
+from aiohttp import web
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (BusinessConnection, BusinessMessagesDeleted, CallbackQuery,
                            ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Message)
@@ -18,30 +20,65 @@ load_dotenv()
 bot = Bot(os.environ["BOT_TOKEN"])
 dp = Dispatcher()
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Moscow"))
-DB = os.getenv("DB_PATH", "flow.db")
+DATABASE_URL = os.environ["DATABASE_URL"]
+pool = None
 RETENTION = 30 * 86400  # архив 30 дней
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS conns(id TEXT PRIMARY KEY, owner INTEGER, enabled INTEGER);
-CREATE TABLE IF NOT EXISTS msgs(conn TEXT, chat INTEGER, mid INTEGER, uid INTEGER, name TEXT, text TEXT,
-  ctype TEXT, fid TEXT, ts INTEGER, deleted INTEGER DEFAULT 0, PRIMARY KEY(conn, chat, mid));
-CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY AUTOINCREMENT, scope INTEGER, kw TEXT, reply TEXT, h1 INTEGER, h2 INTEGER);
-CREATE TABLE IF NOT EXISTS snips(scope INTEGER, name TEXT, text TEXT, PRIMARY KEY(scope, name));
-CREATE TABLE IF NOT EXISTS lib(scope INTEGER, name TEXT, kind TEXT, fid TEXT, PRIMARY KEY(scope, name, kind));
-CREATE TABLE IF NOT EXISTS warns(chat INTEGER, uid INTEGER, n INTEGER, PRIMARY KEY(chat, uid));
-CREATE TABLE IF NOT EXISTS gset(chat INTEGER PRIMARY KEY, antilinks INTEGER DEFAULT 0, warns INTEGER DEFAULT 3,
+CREATE TABLE IF NOT EXISTS conns(id TEXT PRIMARY KEY, owner BIGINT, enabled INTEGER);
+CREATE TABLE IF NOT EXISTS msgs(conn TEXT, chat BIGINT, mid BIGINT, uid BIGINT, name TEXT, text TEXT,
+  ctype TEXT, fid TEXT, ts BIGINT, deleted INTEGER DEFAULT 0, PRIMARY KEY(conn, chat, mid));
+CREATE INDEX IF NOT EXISTS msgs_ts ON msgs(ts);
+CREATE TABLE IF NOT EXISTS rules(id BIGSERIAL PRIMARY KEY, scope BIGINT, kw TEXT, reply TEXT, h1 INTEGER, h2 INTEGER);
+CREATE TABLE IF NOT EXISTS snips(scope BIGINT, name TEXT, text TEXT, PRIMARY KEY(scope, name));
+CREATE TABLE IF NOT EXISTS lib(scope BIGINT, name TEXT, kind TEXT, fid TEXT, PRIMARY KEY(scope, name, kind));
+CREATE TABLE IF NOT EXISTS warns(chat BIGINT, uid BIGINT, n INTEGER, PRIMARY KEY(chat, uid));
+CREATE TABLE IF NOT EXISTS gset(chat BIGINT PRIMARY KEY, antilinks INTEGER DEFAULT 0, warns INTEGER DEFAULT 3,
   mute_min INTEGER DEFAULT 60, flood INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, target TEXT, text TEXT, ts INTEGER, sent INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS posts(id BIGSERIAL PRIMARY KEY, owner BIGINT, target TEXT, text TEXT, ts BIGINT, sent INTEGER DEFAULT 0);
 """
 
 
+def _pg(sql):
+    n, out = 0, []
+    for ch in sql:
+        if ch == "?":
+            n += 1
+            out.append(f"${n}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _dsn(url):
+    p = urlsplit(url)
+    qs = [(k, v) for k, v in parse_qsl(p.query) if k != "channel_binding"]
+    return urlunsplit(p._replace(query=urlencode(qs)))
+
+
+async def init_db():
+    global pool
+    pool = await asyncpg.create_pool(_dsn(DATABASE_URL), min_size=1, max_size=5, statement_cache_size=0,
+                                     max_inactive_connection_lifetime=60)
+    async with pool.acquire() as c:
+        await c.execute(SCHEMA)
+
+
 async def q(sql, args=(), one=False):
-    async with aiosqlite.connect(DB) as db:
-        cur = await db.execute(sql, args)
-        if sql.lstrip()[:6].upper() == "SELECT":
-            return await (cur.fetchone() if one else cur.fetchall())
-        await db.commit()
-        return cur.lastrowid
+    sql = _pg(sql)
+    for attempt in (1, 2):
+        try:
+            async with pool.acquire() as c:
+                if sql.lstrip()[:6].upper() == "SELECT":
+                    return await (c.fetchrow(sql, *args) if one else c.fetch(sql, *args))
+                if "RETURNING" in sql:
+                    return await c.fetchval(sql, *args)
+                await c.execute(sql, *args)
+                return None
+        except (OSError, asyncpg.PostgresConnectionError):
+            if attempt == 2:
+                raise
+            await asyncio.sleep(1)
 
 
 # ---------- общие хелперы ----------
@@ -154,14 +191,16 @@ async def owner_of(conn):
 async def cache(m: Message):
     u = m.from_user
     ct = getattr(m.content_type, "value", str(m.content_type))
-    await q("INSERT OR REPLACE INTO msgs(conn,chat,mid,uid,name,text,ctype,fid,ts) VALUES(?,?,?,?,?,?,?,?,?)",
+    await q("INSERT INTO msgs(conn,chat,mid,uid,name,text,ctype,fid,ts) VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(conn,chat,mid) DO UPDATE SET uid=EXCLUDED.uid, name=EXCLUDED.name, text=EXCLUDED.text, "
+            "ctype=EXCLUDED.ctype, fid=EXCLUDED.fid, ts=EXCLUDED.ts, deleted=0",
             (m.business_connection_id, m.chat.id, m.message_id, u.id if u else 0,
              u.full_name if u else "", m.text or m.caption, ct, fid_of(m), int(time.time())))
 
 
 @dp.business_connection()
 async def on_conn(c: BusinessConnection):
-    await q("INSERT OR REPLACE INTO conns VALUES(?,?,?)", (c.id, c.user.id, int(c.is_enabled)))
+    await q("INSERT INTO conns VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET owner=EXCLUDED.owner, enabled=EXCLUDED.enabled", (c.id, c.user.id, int(c.is_enabled)))
     if c.is_enabled:
         try:
             await bot.send_message(c.user_chat_id, "Бизнес-подключение активно. /start — меню.")
@@ -248,7 +287,7 @@ async def c_rule(m: Message, command: CommandObject):
         mm = re.fullmatch(r"(\d{1,2})-(\d{1,2})", p[2])
         if mm:
             h1, h2 = int(mm[1]), int(mm[2])
-    rid = await q("INSERT INTO rules(scope,kw,reply,h1,h2) VALUES(?,?,?,?,?)", (m.chat.id, p[0].lower(), p[1], h1, h2))
+    rid = await q("INSERT INTO rules(scope,kw,reply,h1,h2) VALUES(?,?,?,?,?) RETURNING id", (m.chat.id, p[0].lower(), p[1], h1, h2))
     await m.reply(f"Правило #{rid} добавлено.")
 
 
@@ -273,7 +312,7 @@ async def c_snip(m: Message, command: CommandObject):
     p = [x.strip() for x in (command.args or "").split("|", 1)]
     if len(p) < 2 or not p[0] or not p[1]:
         return await m.reply("Формат: /snip имя | текст")
-    await q("INSERT OR REPLACE INTO snips VALUES(?,?,?)", (m.chat.id, p[0].lower(), p[1]))
+    await q("INSERT INTO snips VALUES(?,?,?) ON CONFLICT(scope,name) DO UPDATE SET text=EXCLUDED.text", (m.chat.id, p[0].lower(), p[1]))
     await m.reply(f"Шаблон «{p[0].lower()}» сохранён. В чате: .s {p[0].lower()}")
 
 
@@ -293,7 +332,7 @@ async def c_delsnip(m: Message, command: CommandObject):
 async def c_lib(m: Message):
     name = m.caption[5:].strip().lower()
     kind, fid = ("voice", m.voice.file_id) if m.voice else ("animation", m.animation.file_id)
-    await q("INSERT OR REPLACE INTO lib VALUES(?,?,?,?)", (m.chat.id, name, kind, fid))
+    await q("INSERT INTO lib VALUES(?,?,?,?) ON CONFLICT(scope,name,kind) DO UPDATE SET fid=EXCLUDED.fid", (m.chat.id, name, kind, fid))
     await m.reply(f"Сохранено: {name} ({kind}). В чате: .{'voice' if m.voice else 'gif'} {name}")
 
 
@@ -318,7 +357,7 @@ async def c_post(m: Message, command: CommandObject):
         dt = datetime.strptime(p[1], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
     except Exception:
         return await m.reply("Формат: /post @канал | 2026-12-06 18:30 | текст\nБот должен быть админом канала.")
-    pid = await q("INSERT INTO posts(owner,target,text,ts) VALUES(?,?,?,?)",
+    pid = await q("INSERT INTO posts(owner,target,text,ts) VALUES(?,?,?,?) RETURNING id",
                   (m.from_user.id, p[0], p[2], int(dt.timestamp())))
     await m.reply(f"Пост #{pid} запланирован на {dt:%d.%m.%Y %H:%M}.")
 
@@ -365,7 +404,7 @@ FULL = ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_do
 
 
 async def gset(chat):
-    await q("INSERT OR IGNORE INTO gset(chat) VALUES(?)", (chat,))
+    await q("INSERT INTO gset(chat) VALUES(?) ON CONFLICT DO NOTHING", (chat,))
     return await q("SELECT antilinks,warns,mute_min,flood FROM gset WHERE chat=?", (chat,), one=True)
 
 
@@ -376,7 +415,7 @@ async def mute(chat, uid, minutes):
 
 async def add_warn(chat, user, reason):
     _, limit, mins, _ = await gset(chat)
-    await q("INSERT INTO warns VALUES(?,?,1) ON CONFLICT(chat,uid) DO UPDATE SET n=n+1", (chat, user.id))
+    await q("INSERT INTO warns VALUES(?,?,1) ON CONFLICT(chat,uid) DO UPDATE SET n=warns.n+1", (chat, user.id))
     n = (await q("SELECT n FROM warns WHERE chat=? AND uid=?", (chat, user.id), one=True))[0]
     if n >= limit:
         await q("DELETE FROM warns WHERE chat=? AND uid=?", (chat, user.id))
@@ -450,11 +489,18 @@ async def g_any(m: Message):
         await m.reply(r)
 
 
+async def health_server():
+    app = web.Application()
+    app.router.add_get("/", lambda r: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
-    async with aiosqlite.connect(DB) as db:
-        await db.executescript(SCHEMA)
-        await db.commit()
+    await init_db()
+    await health_server()
     task = asyncio.create_task(worker())
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
